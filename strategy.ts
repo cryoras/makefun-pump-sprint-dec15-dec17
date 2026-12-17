@@ -1,7 +1,7 @@
 // Delayed crowd confirmation for the pump.fun bonding-curve replay.
 //
-// Fresh launches are mostly bundled supply that gets dumped into the first
-// minutes of hype, so this bot never buys a curve younger than MIN_AGE slots.
+// The first slots of a launch are bundled supply changing hands, so this
+// bot skips a curve's first MIN_AGE slots before it can be bought.
 // A curve earns a first, small buy only when a short tape window shows a
 // crowd, not a wallet: net SOL flowing in, several distinct buyers, no single
 // buyer dominating, sells small next to buys, and price rising but not yet
@@ -14,11 +14,13 @@
 // strand the position: the exit intent persists and is retried on later
 // batches until the holding is actually gone (sell-retry).
 //
-// The number of distinct mints ever attempted is capped. Without that cap a
-// retrying exit plus eager re-entry churns through hundreds of round trips
-// and bleeds fees; with it, the bot must spend its attempts on curves that
-// passed the crowd test. A late pacing probe only fires if the 20-coin
-// guardrail is at risk near the end of the window.
+// The number of distinct mints ever attempted is capped at 32, one entry
+// per mint. Without that cap a retrying exit plus eager re-entry churns
+// through hundreds of round trips and bleeds fees; with it, the bot must
+// spend its attempts on curves that passed the crowd test. The final
+// window is only 6 hours, so a pacing mode relaxes thresholds when
+// attempted coins fall behind a 4-per-hour pace, keeping the 20-coin
+// guardrail reachable without loosening the strict entry early.
 //
 // Deterministic: no clock, no randomness, iteration over insertion-ordered
 // maps fed by the batch stream.
@@ -28,36 +30,36 @@ import type { Batch, Bot, BotState, OrderInput, Pubkey } from './vendor/makefun-
 const LAMPORTS = 1e9;
 const CURVE_FEE = 0.0125;
 
-const MIN_AGE = 150;
-const MAX_AGE = 4500;
+const MIN_AGE = 30;
+const MAX_AGE = 1500;
 const WINDOW = 75;
-const MIN_NET_SOL = 1.2;
-const MIN_BUYS = 5;
-const MIN_BUYERS = 5;
-const MAX_BUYER_SHARE = 0.55;
-const MAX_SELL_RATIO = 0.35;
-const MIN_PRICE_UP = 0.04;
-const MAX_PRICE_UP = 0.9;
+const MIN_NET_SOL = 1.5;
+const MIN_BUYS = 6;
+const MIN_BUYERS = 6;
+const MAX_BUYER_SHARE = 0.45;
+const MAX_SELL_RATIO = 0.25;
+const MIN_PRICE_UP = 0.08;
+const MAX_PRICE_UP = 0.6;
 const NEAR_HIGH = 0.93;
-const MIN_RQ_SOL = 3;
-const MAX_RQ_SOL = 55;
+const MIN_RQ_SOL = 1.5;
+const MAX_RQ_SOL = 25;
 
-const FIRST_SOL = 0.08;
-const ADD_SOL = 0.14;
-const MAX_STAKE_SOL = 0.8;
+const FIRST_SOL = 0.05;
+const ADD_SOL = 0.07;
+const MAX_STAKE_SOL = 0.3;
 const MIN_BUY_SOL = 0.02;
 const BUY_SLIP_BPS = 1200;
-const MAX_EXPOSURE_SOL = 3.0;
-const MAX_ATTEMPTED_MINTS = 64;
-const MAX_ENTRIES_PER_MINT = 2;
+const MAX_EXPOSURE_SOL = 1.4;
+const MAX_ATTEMPTED_MINTS = 32;
+const MAX_ENTRIES_PER_MINT = 1;
 const COOLDOWN_SLOTS = 300;
 
-const STOP_LOSS = 0.18;
-const TRAIL = 0.22;
-const TRAIL_ARM = 0.08;
+const STOP_LOSS = 0.12;
+const TRAIL = 0.15;
+const TRAIL_ARM = 0.05;
 const TAKE_PROFIT = 1.6;
-const TIME_STOP_SLOTS = 1800;
-const HARD_HOLD_SLOTS = 3600;
+const TIME_STOP_SLOTS = 900;
+const HARD_HOLD_SLOTS = 2400;
 
 interface Trade {
   slot: number;
@@ -223,8 +225,13 @@ export function createStrategy(): Bot {
 
       const elapsedSecs =
         firstBlockTime !== null && lastBlockTime !== null ? lastBlockTime - firstBlockTime : 0;
-      const guardrailAtRisk = elapsedSecs > 4 * 3600 && roundTrips + held.size < 22;
-      const relax = elapsedSecs > 2 * 3600 && roundTrips + held.size < 24;
+      // Pacing for the 20-coin guardrail on the unseen 6-hour final window:
+      // the dev window is far longer, so strict entries alone may not reach
+      // 20 coins in 6 hours. Behind a 4-per-hour pace, thresholds relax;
+      // far behind, small probes on liquid curves fill the count.
+      const paceTarget = Math.min(26, (elapsedSecs / 3600) * 4);
+      const relax = elapsedSecs > 1800 && attempted.size < paceTarget;
+      const guardrailAtRisk = elapsedSecs > 1800 && attempted.size < paceTarget - 5;
 
       let free = Number(state.freeCashLamports()) / LAMPORTS;
       let slotsLeft = state.hello.caps.max_open_positions - state.committedPositionCount();
@@ -266,31 +273,32 @@ export function createStrategy(): Bot {
           if (held.has(mint) || pendingByMint.has(mint) || state.positions.has(mint)) continue;
           if (t.created === null) continue;
           const age = now - t.created;
-          if (age < MIN_AGE || age > MAX_AGE) continue;
+          if (age < MIN_AGE || age > (relax ? 6000 : MAX_AGE)) continue;
           if (t.entries >= MAX_ENTRIES_PER_MINT) continue;
           if (now - t.lastExitSlot < COOLDOWN_SLOTS) continue;
           if (!attempted.has(mint) && attempted.size >= MAX_ATTEMPTED_MINTS) continue;
           const curve = state.curves.get(mint);
           if (!curve || curve.complete) continue;
           const rq = Number(curve.real_quote_reserves) / LAMPORTS;
-          if (rq < MIN_RQ_SOL || rq > MAX_RQ_SOL) continue;
+          if (rq < (relax ? 1.0 : MIN_RQ_SOL) || rq > MAX_RQ_SOL) continue;
           const stats = windowStats(t, now);
           const price = Number(curve.virtual_quote_reserves) / Number(curve.virtual_token_reserves);
           const priceUp = stats.firstPrice > 0 ? price / stats.firstPrice - 1 : 0;
-          const minNet = relax ? 0.5 : MIN_NET_SOL;
+          const minNet = relax ? 0.35 : MIN_NET_SOL;
           const minBuyers = relax ? 3 : MIN_BUYERS;
+          const minBuys = relax ? 3 : MIN_BUYS;
           const ok =
             stats.net >= minNet &&
-            stats.buys >= MIN_BUYS &&
+            stats.buys >= minBuys &&
             stats.buyers >= minBuyers &&
-            stats.maxShare <= MAX_BUYER_SHARE &&
-            stats.sellSol <= stats.buySol * MAX_SELL_RATIO &&
-            priceUp >= MIN_PRICE_UP &&
-            priceUp <= MAX_PRICE_UP &&
+            stats.maxShare <= (relax ? 0.7 : MAX_BUYER_SHARE) &&
+            stats.sellSol <= stats.buySol * (relax ? 0.5 : MAX_SELL_RATIO) &&
+            priceUp >= (relax ? -0.15 : MIN_PRICE_UP) &&
+            priceUp <= (relax ? 1.2 : MAX_PRICE_UP) &&
             stats.high > 0 &&
-            price >= stats.high * NEAR_HIGH;
+            price >= stats.high * (relax ? 0.85 : NEAR_HIGH);
           if (ok) candidates.push({ mint, net: stats.net, probe: false });
-          else if (guardrailAtRisk && rq >= 2 && stats.net >= 0.2 && stats.buyers >= 2) {
+          else if (guardrailAtRisk && rq >= 1.2 && stats.net >= 0.05 && stats.buyers >= 2) {
             candidates.push({ mint, net: stats.net - 100, probe: true });
           }
         }
